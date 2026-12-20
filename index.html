@@ -1,0 +1,1309 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OKX 价格监控</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: #0d0f14; color: #e6e9ef;
+    font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    display: flex; flex-direction: column;
+  }
+  .bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 16px; border-bottom: 1px solid #1c2030;
+  }
+  .brand { color: #8b95a9; letter-spacing: .5px; font-size: 13px; }
+  .bars { display: flex; gap: 6px; }
+  .bars button {
+    background: #161a24; color: #9aa4b8; border: 1px solid #222839;
+    border-radius: 6px; padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer;
+  }
+  .bars button.on { color: #fff; border-color: #3b82f6; background: #101827; }
+  .quote { display: flex; align-items: baseline; font-variant-numeric: tabular-nums; }
+  .quote-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 1px; }
+  .price { font-size: 26px; font-weight: 600; transition: color .12s ease; }
+  .price.up { color: #26a69a; }
+  .price.down { color: #ef5350; }
+  .price.flash-up { animation: flash-up .55s steps(2, end); }
+  .price.flash-down { animation: flash-down .55s steps(2, end); }
+  @keyframes flash-up { 0%, 49% { color: #52d8c0; } 50%, 100% { color: #26a69a; } }
+  @keyframes flash-down { 0%, 49% { color: #ff7b83; } 50%, 100% { color: #ef5350; } }
+  .grid {
+    flex: 1; min-height: 0; display: grid;
+    grid-template-columns: 1fr 1fr; gap: 1px; background: #1c2030;
+  }
+  @media (max-width: 760px) {
+    .grid { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+  }
+  .card { background: #0d0f14; display: flex; flex-direction: column; min-height: 0; padding: 10px 12px 6px; }
+  .head { display: flex; align-items: baseline; justify-content: space-between; padding: 0 4px 8px; }
+  .sym { color: #8b95a9; font-size: 13px; }
+  .chart { position: relative; flex: 1; min-height: 0; }
+  .chart canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; cursor: crosshair; }
+</style>
+</head>
+<body>
+<header class="bar">
+  <span class="brand">OKX · 价格监控</span>
+  <nav class="bars" id="bars">
+    <button data-bar="1m" class="on">1m</button>
+    <button data-bar="5m">5m</button>
+    <button data-bar="15m">15m</button>
+    <button data-bar="1H">1H</button>
+    <button data-bar="4H">4H</button>
+  </nav>
+</header>
+<main class="grid">
+  <section class="card" data-symbol="BTC-USDT" data-decimals="1">
+    <div class="head">
+      <span class="sym">BTC/USDT</span>
+      <div class="quote">
+        <span class="quote-meta"><span class="price">--</span></span>
+      </div>
+    </div>
+    <div class="chart"><canvas></canvas></div>
+  </section>
+  <section class="card" data-symbol="ETH-USDT" data-decimals="2">
+    <div class="head">
+      <span class="sym">ETH/USDT</span>
+      <div class="quote">
+        <span class="quote-meta"><span class="price">--</span></span>
+      </div>
+    </div>
+    <div class="chart"><canvas></canvas></div>
+  </section>
+</main>
+<script>
+'use strict';
+
+// 内存优化要点：
+// 1. K 线用定长 Float64Array 环形缓冲（每标的含顾比均线约 112KB），永不扩容、不产生 GC 垃圾
+// 2. 不引入图表库，单个 canvas 手绘，DPR 上限 2，避免大位图
+// 3. rAF 合帧 + dirty 标记：每帧最多画一次；页面隐藏时不绘制、不解析 K 线推送，恢复时用 REST 补齐
+// 4. DOM 仅在价格文本变化时更新
+// 5. 每个 WS 仅一个实例，断线指数退避重连，重连后重新拉取历史 K 线
+// 6. 订单块/反转信号分析只用固定容量的滚动窗口，区域每类最多 10 个、信号最多 64 条
+
+const WS_PUBLIC = 'wss://ws.okx.com/ws/v5/public';       // tickers 频道
+const WS_BUSINESS = 'wss://ws.okx.com/ws/v5/business';   // candle 频道
+const REST = 'https://www.okx.com/api/v5/market/candles';
+
+const CAP = 700;     // 每个标的的 K 线环形缓冲容量
+const SLOT = 8;      // 每根 K 线占用的目标像素宽度
+const PAD_R = 68;    // 右侧最新价标签区域宽度
+const UP = '#26a69a';
+const DOWN = '#ef5350';
+const BG = '#0d0f14';
+const EMA_COLOR = '#f5c542';
+
+// 订单块参数，移植自 Pine 指标的 BSL/SSL 区域核心逻辑
+const PIVOT_LEN = 15;      // 枢轴长度：左右各 15 根 K 线确认一个波段高/低点
+const MAX_ZONES = 10;      // 每类（压力/支撑）最多保留的区域数
+const ATR_LEN = 14;
+const WIN = PIVOT_LEN * 2 + 1;
+const ZONE_CAPACITY = 5.0; // 区域成交量容量（平均成交量的倍数）
+const MAX_SIGNALS = 64;    // 每标的保留的反转信号数上限
+const BSL = { label: '压力', fill: 'rgba(242,54,69,0.14)', border: 'rgba(242,54,69,0.55)', fillSwept: 'rgba(242,54,69,0.03)', borderSwept: 'rgba(242,54,69,0.25)', text: 'rgba(242,54,69,0.85)', sig: '242,54,69' };
+const SSL = { label: '支撑', fill: 'rgba(8,153,129,0.14)', border: 'rgba(8,153,129,0.55)', fillSwept: 'rgba(8,153,129,0.03)', borderSwept: 'rgba(8,153,129,0.25)', text: 'rgba(8,153,129,0.85)', sig: '8,153,129' };
+
+// 市场结构订单块（MSB + OB）参数，移植自 Pine 指标核心逻辑（使用默认设置）
+const OB_PIVOT = 7;        // 枢轴回溯长度
+const OB_MSB_Z = 0.5;      // MSB 动量 Z 分数阈值
+const OB_LOOKBACK = 10;    // 突破前寻找反向 K 线的范围
+const OB_MAX = 10;         // 最大活跃订单块数
+const OB_EXTEND = 15;      // 未破坏订单块向右延伸的 K 线数
+const OB_WIN = OB_PIVOT * 2 + 1;
+const OB_CHG_LEN = 50;     // 动量统计窗口
+const OB_VOL_LEN = 100;    // 成交量百分位窗口
+
+// 指标参数：EMA200（当前周期）+ Supertrend（ATR 10 / 倍数 3）
+const EMA_LEN = 200;
+const ST_ATR_LEN = 10;
+const ST_MULT = 3;
+const GMMA_PERIODS = [3, 5, 8, 10, 12, 15, 30, 35, 40, 45, 50, 60];
+const GMMA_FAST_END = 6;
+const BAR_MS = { '1m': 60_000, '5m': 300_000, '15m': 900_000, '1H': 3_600_000, '4H': 14_400_000 };
+
+class CandleSeries {
+  constructor(cap) {
+    this.cap = cap;
+    this.ts = new Float64Array(cap);
+    this.open = new Float64Array(cap);
+    this.high = new Float64Array(cap);
+    this.low = new Float64Array(cap);
+    this.close = new Float64Array(cap);
+    this.vol = new Float64Array(cap);
+    this.ema = new Float64Array(cap);     // EMA200 值（未就绪为 NaN）
+    this.st = new Float64Array(cap);      // Supertrend 线（未就绪为 NaN）
+    this.stUp = new Uint8Array(cap);      // Supertrend 方向：1=多 0=空
+    this.gmma = Array.from({ length: GMMA_PERIODS.length }, () => new Float64Array(cap));
+    this.n = 0;      // 已有根数
+    this.head = 0;   // 最旧一根的位置
+    this.base = 0;   // 最旧一根的序号（用于区域/信号定位）
+  }
+  reset() { this.n = 0; this.head = 0; this.base = 0; }
+  idx(k) { return (this.head + k) % this.cap; }  // k=0 为最旧，k=n-1 为最新
+  push(ts, o, h, l, c, v) {
+    const last = this.n ? this.idx(this.n - 1) : -1;
+    if (last >= 0 && ts === this.ts[last]) {
+      this.ts[last] = ts; this.open[last] = o; this.high[last] = h; this.low[last] = l; this.close[last] = c; this.vol[last] = v;
+      return this.base + this.n - 1;
+    }
+    if (last >= 0 && ts < this.ts[last]) return -1;  // 过期数据，丢弃
+    let i;
+    if (this.n < this.cap) {
+      i = this.idx(this.n);
+      this.n++;
+    } else {
+      i = this.head;
+      this.head = (this.head + 1) % this.cap;     // 覆盖最旧一根
+      this.base++;
+    }
+    this.ts[i] = ts; this.open[i] = o; this.high[i] = h; this.low[i] = l; this.close[i] = c; this.vol[i] = v;
+    this.ema[i] = NaN; this.st[i] = NaN; this.stUp[i] = 0;
+    for (let j = 0; j < this.gmma.length; j++) this.gmma[j][i] = NaN;
+    return this.base + this.n - 1;
+  }
+}
+
+// 订单块分析状态：滚动窗口只保留最近 WIN 根收盘 K 线，区域与信号数量固定上限
+function createAnalysis() {
+  return {
+    hi: new Float64Array(WIN), lo: new Float64Array(WIN), op: new Float64Array(WIN),
+    cl: new Float64Array(WIN), at: new Float64Array(WIN), sq: new Float64Array(WIN),
+    vl: new Float64Array(WIN),
+    wn: 0, whead: 0,
+    prevClose: NaN, atrCount: 0, atrSum: 0, atr: NaN,
+    bsl: [], ssl: [],
+  };
+}
+
+function resetAnalysis(p) {
+  const a = p.an;
+  a.wn = 0; a.whead = 0;
+  a.prevClose = NaN; a.atrCount = 0; a.atrSum = 0; a.atr = NaN;
+  a.bsl.length = 0; a.ssl.length = 0;
+  p.signals.length = 0;
+}
+
+// ---------- 指标：EMA200 与 Supertrend ----------
+
+function createIndicatorState() {
+  return {
+    prevClose: NaN,
+    atrCount: 0, atrSum: 0, atr: NaN,
+    up: NaN, dn: NaN, trend: 1,
+    emaCount: 0, emaSum: 0, ema: NaN,
+    gmmaCount: new Uint16Array(GMMA_PERIODS.length),
+    gmmaSum: new Float64Array(GMMA_PERIODS.length),
+    gmma: new Float64Array(GMMA_PERIODS.length),
+  };
+}
+
+function copyIndicatorState(source, target) {
+  target.prevClose = source.prevClose;
+  target.atrCount = source.atrCount;
+  target.atrSum = source.atrSum;
+  target.atr = source.atr;
+  target.up = source.up;
+  target.dn = source.dn;
+  target.trend = source.trend;
+  target.emaCount = source.emaCount;
+  target.emaSum = source.emaSum;
+  target.ema = source.ema;
+  target.gmmaCount.set(source.gmmaCount);
+  target.gmmaSum.set(source.gmmaSum);
+  target.gmma.set(source.gmma);
+}
+
+function stepIndicators(st, h, l, c) {
+  // Supertrend 的 ATR（Wilder RMA）
+  const tr = Number.isNaN(st.prevClose) ? h - l : Math.max(h - l, Math.abs(h - st.prevClose), Math.abs(l - st.prevClose));
+  st.atrCount++;
+  if (st.atrCount <= ST_ATR_LEN) {
+    st.atrSum += tr;
+    if (st.atrCount === ST_ATR_LEN) st.atr = st.atrSum / ST_ATR_LEN;
+  } else {
+    st.atr = (st.atr * (ST_ATR_LEN - 1) + tr) / ST_ATR_LEN;
+  }
+
+  // Supertrend，等价 TradingView 内置 ta.supertrend(3, 10)
+  if (st.atrCount >= ST_ATR_LEN) {
+    const hl2 = (h + l) / 2;
+    const rawUp = hl2 - ST_MULT * st.atr;
+    const rawDn = hl2 + ST_MULT * st.atr;
+    const up1 = Number.isNaN(st.up) ? rawUp : st.up;
+    const dn1 = Number.isNaN(st.dn) ? rawDn : st.dn;
+    let up = rawUp, dn = rawDn;
+    if (!Number.isNaN(st.prevClose)) {
+      if (st.prevClose > up1) up = Math.max(up, up1);
+      if (st.prevClose < dn1) dn = Math.min(dn, dn1);
+    }
+    if (st.trend === -1 && c > dn1) st.trend = 1;
+    else if (st.trend === 1 && c < up1) st.trend = -1;
+    st.up = up; st.dn = dn;
+  }
+
+  // EMA(200)：前 200 根用 SMA 作为种子，之后按标准 EMA 递推
+  st.emaCount++;
+  if (st.emaCount <= EMA_LEN) {
+    st.emaSum += c;
+    if (st.emaCount === EMA_LEN) st.ema = st.emaSum / EMA_LEN;
+  } else {
+    st.ema += (c - st.ema) * (2 / (EMA_LEN + 1));
+  }
+
+  // 标准 Guppy MMA：6 条短期 EMA + 6 条长期 EMA
+  for (let i = 0; i < GMMA_PERIODS.length; i++) {
+    const period = GMMA_PERIODS[i];
+    st.gmmaCount[i]++;
+    if (st.gmmaCount[i] <= period) {
+      st.gmmaSum[i] += c;
+      if (st.gmmaCount[i] === period) st.gmma[i] = st.gmmaSum[i] / period;
+    } else {
+      st.gmma[i] += (c - st.gmma[i]) * (2 / (period + 1));
+    }
+  }
+  st.prevClose = c;
+}
+
+// 用未收盘的最后一根 K 线预览指标值（写入环形缓冲，不改动已收盘状态）
+function previewIndicators(p) {
+  const s = p.series;
+  if (!s.n) return;
+  const i = s.idx(s.n - 1);
+  const tmp = p.indTmp;
+  copyIndicatorState(p.ind, tmp);
+  stepIndicators(tmp, s.high[i], s.low[i], s.close[i]);
+  s.ema[i] = tmp.ema;
+  s.st[i] = tmp.trend === 1 ? tmp.up : tmp.dn;
+  s.stUp[i] = tmp.trend === 1 ? 1 : 0;
+  for (let j = 0; j < GMMA_PERIODS.length; j++) s.gmma[j][i] = tmp.gmma[j];
+}
+
+// ---------- 市场结构订单块（MSB + OB） ----------
+
+function createObState() {
+  return {
+    hi: new Float64Array(OB_WIN), lo: new Float64Array(OB_WIN),
+    op: new Float64Array(OB_WIN), cl: new Float64Array(OB_WIN),
+    wn: 0, whead: 0,
+    prevClose: NaN,
+    chg: new Float64Array(OB_CHG_LEN), chgHead: 0, chgCount: 0,
+    vol: new Float64Array(OB_VOL_LEN), volHead: 0, volCount: 0,
+    lastPh: NaN, lastPhSeq: 0, lastPl: NaN, lastPlSeq: 0,
+    obs: [], msb: [],
+  };
+}
+
+function resetOb(p) {
+  const a = p.ob;
+  a.wn = 0; a.whead = 0; a.prevClose = NaN;
+  a.chgHead = 0; a.chgCount = 0;
+  a.volHead = 0; a.volCount = 0;
+  a.lastPh = NaN; a.lastPl = NaN;
+  a.obs.length = 0; a.msb.length = 0;
+}
+
+function processObBar(p, o, h, l, c, v, seq) {
+  const a = p.ob;
+  const prevC = a.prevClose;
+
+  // 动量 Z 分数与成交量百分位
+  let momentumZ = NaN;
+  if (!Number.isNaN(prevC)) {
+    const pc = c - prevC;
+    a.chg[a.chgHead] = pc;
+    a.chgHead = (a.chgHead + 1) % OB_CHG_LEN;
+    if (a.chgCount < OB_CHG_LEN) a.chgCount++;
+    if (a.chgCount === OB_CHG_LEN) {
+      let sum = 0;
+      for (let i = 0; i < OB_CHG_LEN; i++) sum += a.chg[i];
+      const mean = sum / OB_CHG_LEN;
+      let sq = 0;
+      for (let i = 0; i < OB_CHG_LEN; i++) { const d = a.chg[i] - mean; sq += d * d; }
+      const sd = Math.sqrt(sq / OB_CHG_LEN);
+      if (sd > 0) momentumZ = (pc - mean) / sd;
+    }
+  }
+  a.prevClose = c;
+
+  a.vol[a.volHead] = v;
+  a.volHead = (a.volHead + 1) % OB_VOL_LEN;
+  if (a.volCount < OB_VOL_LEN) a.volCount++;
+  let volPercent = 0;
+  if (a.volCount > 1) {
+    let less = 0;
+    for (let i = 0; i < a.volCount; i++) if (a.vol[i] < v) less++;
+    volPercent = (less / (a.volCount - 1)) * 100;
+  }
+
+  // 写入枢轴窗口
+  let i;
+  if (a.wn < OB_WIN) {
+    i = (a.whead + a.wn) % OB_WIN;
+    a.wn++;
+  } else {
+    i = a.whead;
+    a.whead = (a.whead + 1) % OB_WIN;
+  }
+  a.hi[i] = h; a.lo[i] = l; a.op[i] = o; a.cl[i] = c;
+
+  // 枢轴高/低点（左右各 OB_PIVOT 根）
+  if (a.wn === OB_WIN) {
+    const ci = (a.whead + OB_PIVOT) % OB_WIN;
+    const ch = a.hi[ci], cl = a.lo[ci];
+    let isHigh = true, isLow = true;
+    for (let k = 0; k < OB_WIN; k++) {
+      if (k === OB_PIVOT) continue;
+      const j = (a.whead + k) % OB_WIN;
+      if (k < OB_PIVOT) {
+        if (ch <= a.hi[j]) isHigh = false;
+        if (cl >= a.lo[j]) isLow = false;
+      } else {
+        if (ch < a.hi[j]) isHigh = false;
+        if (cl > a.lo[j]) isLow = false;
+      }
+    }
+    if (isHigh) { a.lastPh = ch; a.lastPhSeq = seq - OB_PIVOT; }
+    if (isLow) { a.lastPl = cl; a.lastPlSeq = seq - OB_PIVOT; }
+  }
+
+  // 市场结构突破（MSB）：收盘突破最近枢轴，且动量达标
+  const isBull = !Number.isNaN(a.lastPh) && c > a.lastPh && prevC <= a.lastPh && momentumZ > OB_MSB_Z;
+  const isBear = !Number.isNaN(a.lastPl) && c < a.lastPl && prevC >= a.lastPl && momentumZ < -OB_MSB_Z;
+
+  if (isBull || isBear) {
+    // 突破前 OB_LOOKBACK 根内最近的反向 K 线作为订单块；找不到则取当前 K 线
+    let obIdx = 0;
+    for (let k = 1; k <= OB_LOOKBACK && k < a.wn; k++) {
+      const j = (a.whead + a.wn - 1 - k) % OB_WIN;
+      if ((isBull && a.cl[j] < a.op[j]) || (isBear && a.cl[j] > a.op[j])) { obIdx = k; break; }
+    }
+    const oi = (a.whead + a.wn - 1 - obIdx) % OB_WIN;
+    const top = a.hi[oi], bottom = a.lo[oi];
+    const score = Math.min(100, Math.abs(momentumZ) * 20 + volPercent * 0.5);
+
+    a.obs.push({ top, bottom, left: seq - obIdx, right: seq, isBull, isHPZ: score > 80, score, mitigated: false, mitSeq: 0 });
+    a.msb.push({ s0: isBull ? a.lastPhSeq : a.lastPlSeq, s1: seq, price: isBull ? a.lastPh : a.lastPl, isBull });
+    if (a.msb.length > 16) a.msb.shift();
+
+    if (isBull) a.lastPh = NaN; else a.lastPl = NaN;
+  }
+
+  // 动态管理：未破坏的延伸；被反向击穿后破坏并冻结
+  for (const z of a.obs) {
+    if (z.mitigated) continue;
+    z.right = seq;
+    if (z.isBull ? l < z.bottom : h > z.top) {
+      z.mitigated = true;
+      z.mitSeq = seq;
+    }
+  }
+  while (a.obs.length > OB_MAX) a.obs.shift();
+}
+
+function addBsl(p, seq, top, bottom, capacity) {
+  const zones = p.an.bsl;
+  for (let i = zones.length - 1; i >= 0; i--) {
+    const ex = zones[i];
+    if (ex.swept) continue;
+    if (Math.max(bottom, ex.bottom) <= Math.min(top, ex.top)) {  // 与活跃区域重叠
+      if (top > ex.top) zones.splice(i, 1);   // 更高的压力替换旧区域
+      else return;                            // 否则丢弃新区域
+    }
+  }
+  zones.unshift({ top, bottom, left: seq, right: seq, swept: false, signaled: false, deltas: [0, 0, 0, 0], volumeTraded: 0, capacity, health: 100 });
+  if (zones.length > MAX_ZONES) zones.pop();
+}
+
+function addSsl(p, seq, top, bottom, capacity) {
+  const zones = p.an.ssl;
+  for (let i = zones.length - 1; i >= 0; i--) {
+    const ex = zones[i];
+    if (ex.swept) continue;
+    if (Math.max(bottom, ex.bottom) <= Math.min(top, ex.top)) {
+      if (bottom < ex.bottom) zones.splice(i, 1);   // 更低的支撑替换旧区域
+      else return;
+    }
+  }
+  zones.unshift({ top, bottom, left: seq, right: seq, swept: false, signaled: false, deltas: [0, 0, 0, 0], volumeTraded: 0, capacity, health: 100 });
+  if (zones.length > MAX_ZONES) zones.pop();
+}
+
+// 反转信号：ABS 极端吸收 / EXH 枯竭 / DIV 背离 / REJ 回弹拒绝
+function evaluateReversals(p, z, isBsl, barH, barL, barC, barDelta, barVol, seq) {
+  if (z.signaled) return;
+  let absTotalD = 0;
+  for (let i = 0; i < 4; i++) absTotalD += Math.abs(z.deltas[i]);
+  if (!(absTotalD > 0)) return;
+
+  const outerD = z.deltas[isBsl ? 3 : 0];
+  const isSweeping = isBsl ? barH > z.top : barL < z.bottom;
+  const closesInside = isBsl ? (barC <= z.top && barC >= z.bottom) : (barC >= z.bottom && barC <= z.top);
+  const mid = (z.top + z.bottom) / 2;
+  const closesRejecting = isBsl ? barC < mid : barC > mid;
+  const ratio = Math.abs(outerD) / (absTotalD + 0.0001);
+
+  let type = '', significance = 0;
+
+  if (isSweeping && ((isBsl && outerD < 0) || (!isBsl && outerD > 0)) && ratio > 0.2) {
+    type = 'ABS'; significance = ratio * 2;
+  }
+  if (!type && isSweeping && ratio < 0.1) {
+    type = 'EXH'; significance = 1 - ratio * 5;
+  }
+  if (!type && closesInside && ratio > 0.6 && ((isBsl && outerD > 0) || (!isBsl && outerD < 0))) {
+    type = 'DIV'; significance = ratio;
+  }
+  if (!type && isSweeping && closesRejecting) {
+    const barRatio = Math.abs(barDelta) / (barVol + 0.0001);
+    if (((isBsl && barDelta < 0) || (!isBsl && barDelta > 0)) && barRatio > 0.2) {
+      type = 'REJ'; significance = barRatio * 2;
+    }
+  }
+  if (!type) return;
+
+  z.signaled = true;
+  significance = Math.min(Math.max(significance, 0), 1);
+  const trans = significance > 0.7 ? 10 : significance > 0.4 ? 30 : 50;
+  const sigs = p.signals;
+  sigs.push({ seq, type, isBsl, trans });
+  if (sigs.length > MAX_SIGNALS) sigs.shift();
+}
+
+function updateZones(p, zones, isBsl, h, l, c, barDelta, range, vol, seq) {
+  for (const z of zones) {
+    if (z.swept) continue;
+    z.right = seq;
+
+    // 四个价格象限内按重叠比例累积 Delta 与成交量
+    let hit = false;
+    const step = (z.top - z.bottom) / 4;
+    for (let j = 0; j < 4; j++) {
+      const qBot = z.bottom + j * step;
+      const qTop = qBot + step;
+      const overlap = Math.min(h, qTop) - Math.max(l, qBot);
+      if (overlap > 0) {
+        hit = true;
+        const r = range === 0 ? 0 : overlap / range;
+        z.deltas[j] += barDelta * r;
+        z.volumeTraded += vol * r;
+      }
+    }
+
+    if (isBsl ? h > z.top : l < z.bottom) z.swept = true;
+
+    if (!z.swept) {
+      const health = 100 - (z.volumeTraded / z.capacity) * 100;
+      z.health = health > 0 ? health | 0 : 0;
+    }
+
+    if (hit || z.swept) evaluateReversals(p, z, isBsl, h, l, c, barDelta, vol, seq);
+  }
+}
+
+function processClosedBar(p, o, h, l, c, v, seq) {
+  // 指标：EMA200 / Supertrend 提交到环形缓冲
+  stepIndicators(p.ind, h, l, c);
+  const ser = p.series;
+  const k = seq - ser.base;
+  if (k >= 0 && k < ser.n) {
+    const si = ser.idx(k);
+    ser.ema[si] = p.ind.ema;
+    ser.st[si] = p.ind.trend === 1 ? p.ind.up : p.ind.dn;
+    ser.stUp[si] = p.ind.trend === 1 ? 1 : 0;
+    for (let j = 0; j < GMMA_PERIODS.length; j++) ser.gmma[j][si] = p.ind.gmma[j];
+  }
+
+  // 市场结构订单块
+  processObBar(p, o, h, l, c, v, seq);
+
+  const a = p.an;
+
+  // ATR(14)：Wilder RMA，与 Pine ta.atr 一致
+  const tr = Number.isNaN(a.prevClose) ? h - l : Math.max(h - l, Math.abs(h - a.prevClose), Math.abs(l - a.prevClose));
+  a.prevClose = c;
+  a.atrCount++;
+  if (a.atrCount <= ATR_LEN) {
+    a.atrSum += tr;
+    if (a.atrCount === ATR_LEN) a.atr = a.atrSum / ATR_LEN;
+  } else {
+    a.atr = (a.atr * (ATR_LEN - 1) + tr) / ATR_LEN;
+  }
+
+  // 写入滚动窗口
+  let i;
+  if (a.wn < WIN) {
+    i = (a.whead + a.wn) % WIN;
+    a.wn++;
+  } else {
+    i = a.whead;
+    a.whead = (a.whead + 1) % WIN;
+  }
+  a.hi[i] = h; a.lo[i] = l; a.op[i] = o; a.cl[i] = c; a.at[i] = a.atr; a.sq[i] = seq; a.vl[i] = v;
+
+  // 窗口满后检查 PIVOT_LEN 根之前的 K 线是否为枢轴高点/低点
+  if (a.wn === WIN) {
+    const ci = (a.whead + PIVOT_LEN) % WIN;
+    const ch = a.hi[ci], cl = a.lo[ci];
+    let isHigh = true, isLow = true;
+    for (let k = 0; k < WIN; k++) {
+      if (k === PIVOT_LEN) continue;
+      const j = (a.whead + k) % WIN;
+      if (k < PIVOT_LEN) {          // 左侧 K 线：要求严格高于/低于
+        if (ch <= a.hi[j]) isHigh = false;
+        if (cl >= a.lo[j]) isLow = false;
+      } else {                      // 右侧 K 线：允许持平
+        if (ch < a.hi[j]) isHigh = false;
+        if (cl > a.lo[j]) isLow = false;
+      }
+    }
+    if (isHigh || isLow) {
+      let volSum = 0;
+      for (let k = WIN - PIVOT_LEN; k < WIN; k++) volSum += a.vl[(a.whead + k) % WIN];
+      let avgVol = volSum / PIVOT_LEN;
+      if (!(avgVol > 0)) avgVol = 1;
+      const capacity = avgVol * ZONE_CAPACITY;   // 区域血量上限
+      const catr = a.at[ci];
+      if (isHigh) {
+        let bottom = Math.max(a.cl[ci], a.op[ci]);
+        if (catr > 0 && ch - bottom < catr * 0.1) bottom = ch - catr * 0.1;
+        addBsl(p, a.sq[ci], ch, bottom, capacity);
+      }
+      if (isLow) {
+        let top = Math.min(a.cl[ci], a.op[ci]);
+        if (catr > 0 && top - cl < catr * 0.1) top = cl + catr * 0.1;
+        addSsl(p, a.sq[ci], top, cl, capacity);
+      }
+    }
+  }
+
+  const range = h - l;
+  const barDelta = range === 0 ? 0 : v * (c - o) / range;
+  updateZones(p, a.bsl, true, h, l, c, barDelta, range, v, seq);
+  updateZones(p, a.ssl, false, h, l, c, barDelta, range, v, seq);
+}
+
+const panels = new Map();
+let bar = '1m';
+let dirty = true;
+let raf = 0;
+
+for (const card of document.querySelectorAll('.card')) {
+  const canvas = card.querySelector('canvas');
+  const p = {
+    instId: card.dataset.symbol,
+    decimals: Number(card.dataset.decimals),
+    canvas,
+    ctx: canvas.getContext('2d', { alpha: false }),
+    series: new CandleSeries(CAP),
+    an: createAnalysis(),
+    ob: createObState(),
+    ind: createIndicatorState(),
+    indTmp: createIndicatorState(),
+    signals: [],
+    priceEl: card.querySelector('.price'),
+    lastText: '',
+    lastPrice: NaN,
+    lastFlashAt: 0,
+    pointer: null,
+    w: 0, h: 0, dpr: 1,
+  };
+  panels.set(p.instId, p);
+  setupResize(p);
+}
+
+function formatCountdown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  return hours > 0
+  ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+  : `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function updateCountdowns() {
+  if (document.hidden) return;
+  dirty = true;
+  requestRender();
+}
+
+updateCountdowns();
+setInterval(updateCountdowns, 1000);
+
+function resetPanelAnalysis(p) {
+  resetAnalysis(p);
+  resetOb(p);
+  p.ind = createIndicatorState();
+  p.indTmp = createIndicatorState();
+}
+
+function setupResize(p) {
+  const ro = new ResizeObserver(() => {
+    const cw = p.canvas.clientWidth, ch = p.canvas.clientHeight;
+    if (!cw || !ch) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.round(cw), h = Math.round(ch);
+    if (w === p.w && h === p.h && dpr === p.dpr) return;
+    p.w = w; p.h = h; p.dpr = dpr;
+    p.canvas.width = Math.round(w * dpr);
+    p.canvas.height = Math.round(h * dpr);
+    p.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    dirty = true;
+    requestRender();
+  });
+  ro.observe(p.canvas);
+  p.canvas.addEventListener('pointermove', event => {
+    const rect = p.canvas.getBoundingClientRect();
+    p.pointer = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    dirty = true;
+    requestRender();
+  });
+  p.canvas.addEventListener('pointerleave', () => {
+    if (!p.pointer) return;
+    p.pointer = null;
+    dirty = true;
+    requestRender();
+  });
+}
+
+function requestRender() {
+  if (raf) return;
+  raf = requestAnimationFrame(tick);
+}
+
+function tick() {
+  raf = 0;
+  if (document.hidden || !dirty) return;
+  dirty = false;
+  for (const p of panels.values()) draw(p);
+}
+
+const FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+
+function draw(p) {
+  const ctx = p.ctx, W = p.w, H = p.h;
+  if (!W || !H) return;
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+
+  const s = p.series;
+  if (!s.n) return;
+
+  const chartW = W - PAD_R;
+  const chartH = H - 16;
+  if (chartW < 24 || chartH < 24) return;
+
+  const vis = Math.max(1, Math.min(s.n, Math.floor(chartW / SLOT)));
+  const slot = chartW / vis;
+  const start = s.n - vis;
+  const seqStart = s.base + start;
+  const seqEnd = s.base + s.n - 1;
+
+  let lo = Infinity, hi = -Infinity;
+  for (let k = start; k < s.n; k++) {
+    const i = s.idx(k);
+    if (s.low[i] < lo) lo = s.low[i];
+    if (s.high[i] > hi) hi = s.high[i];
+  }
+  const cLo = lo, cHi = hi;
+  const span0 = hi > lo ? hi - lo : Math.max(Math.abs(lo) * 0.001, 1);
+
+  // 指标线纳入纵轴范围
+  for (let k = start; k < s.n; k++) {
+    const i = s.idx(k);
+    const e = s.ema[i], t = s.st[i];
+    if (e > 0) { if (e < lo) lo = e; if (e > hi) hi = e; }
+    if (t > 0) { if (t < lo) lo = t; if (t > hi) hi = t; }
+    for (let j = 0; j < GMMA_PERIODS.length; j++) {
+      const g = s.gmma[j][i];
+      if (g > 0) { if (g < lo) lo = g; if (g > hi) hi = g; }
+    }
+  }
+  // 区域类（压力/支撑、订单块）只在离可见 K 线不太远时纳入，避免纵轴被远方区域压缩
+  const boundLo = cLo - span0 * 1.5, boundHi = cHi + span0 * 1.5;
+  const includeRange = (b, t) => {
+    if (t < boundLo || b > boundHi) return;
+    if (b < lo) lo = b;
+    if (t > hi) hi = t;
+  };
+  const an = p.an;
+  for (const list of [an.bsl, an.ssl]) {
+    for (const z of list) {
+      if ((z.swept ? z.right : seqEnd) < seqStart) continue;
+      includeRange(z.bottom, z.top);
+    }
+  }
+  for (const z of p.ob.obs) {
+    if ((z.mitigated ? z.mitSeq : seqEnd + OB_EXTEND) < seqStart) continue;
+    includeRange(z.bottom, z.top);
+  }
+  if (lo === hi) { lo -= 1; hi += 1; }
+  const padY = (hi - lo) * 0.06;
+  lo -= padY; hi += padY;
+  const span = hi - lo;
+  const y = v => 8 + ((hi - v) / span) * chartH;
+
+  const x0 = chartW - vis * slot;
+  const liveI = s.idx(s.n - 1);
+  const liveH = s.high[liveI], liveL = s.low[liveI];
+
+  drawPriceScale(ctx, W, chartW, chartH, lo, hi, y);
+
+  ctx.font = '11px ' + FONT;
+  ctx.lineWidth = 1;
+
+  // 叠加层（K 线之下）
+  drawMsbLines(ctx, p, seqStart, seqEnd, x0, slot, chartW, y);
+  drawZones(ctx, an.bsl, true, seqStart, seqEnd, liveH, liveL, x0, slot, chartW, H, y, BSL);
+  drawZones(ctx, an.ssl, false, seqStart, seqEnd, liveH, liveL, x0, slot, chartW, H, y, SSL);
+  drawOrderBlocks(ctx, p, seqStart, seqEnd, x0, slot, chartW, H, y);
+  drawGuppyLines(ctx, s, start, x0, slot, y);
+  drawIndicatorLines(ctx, s, start, x0, slot, y);
+
+  // K 线
+  ctx.lineWidth = 1;
+  const bodyW = Math.max(1, Math.floor(slot) - 3);
+  for (let k = start; k < s.n; k++) {
+    const i = s.idx(k);
+    const o = s.open[i], c = s.close[i];
+    const color = c >= o ? UP : DOWN;
+    const cx = Math.floor(x0 + (k - start) * slot + slot / 2) + 0.5;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(cx, y(s.high[i]));
+    ctx.lineTo(cx, y(s.low[i]));
+    ctx.stroke();
+    const yc = y(c), yo = y(o);
+    ctx.fillRect(Math.round(cx - bodyW / 2), Math.min(yc, yo), bodyW, Math.max(1, Math.abs(yc - yo)));
+  }
+
+  // 反转信号（K 线之上）
+  drawSignals(ctx, p, s, seqStart, seqEnd, x0, slot, chartW, H, y);
+
+  if (!p.pointer) {
+    // 最新价虚线与标签
+    const lp = s.close[liveI];
+    const ly = Math.min(Math.max(12, H - 32), Math.max(12, y(lp)));
+    ctx.strokeStyle = '#2a3040';
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(ly) + 0.5);
+    ctx.lineTo(chartW, Math.round(ly) + 0.5);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const tw = PAD_R - 8, th = 18;
+    ctx.font = '11px ' + FONT;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = s.close[liveI] >= s.open[liveI] ? UP : DOWN;
+    ctx.fillRect(chartW + 4, Math.round(ly - th / 2), tw, th);
+    ctx.fillStyle = BG;
+    ctx.fillText(lp.toFixed(p.decimals), chartW + 4 + tw / 2, ly);
+
+    // K 线倒计时跟随图表右侧的实时价格标记
+    const interval = BAR_MS[bar];
+    if (interval) {
+      const untilClose = s.ts[liveI] + interval - Date.now();
+      const remaining = untilClose > 0 && untilClose <= interval
+        ? untilClose
+        : interval - (Date.now() % interval);
+      ctx.font = '10px ' + FONT;
+      ctx.fillStyle = '#9aa4b8';
+      ctx.fillText(formatCountdown(remaining), chartW + 4 + tw / 2, ly + 17);
+    }
+  }
+
+  drawCrosshair(ctx, p, chartW, H, chartH, lo, hi, y);
+}
+
+function drawPriceScale(ctx, W, chartW, chartH, lo, hi, y) {
+  const tickSize = 100;
+  const firstTick = Math.ceil(lo / tickSize) * tickSize;
+  ctx.font = '10px ' + FONT;
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  ctx.strokeStyle = '#1c2030';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(chartW + 0.5, 0);
+  ctx.lineTo(chartW + 0.5, chartH + 8);
+  ctx.stroke();
+
+  for (let value = firstTick; value <= hi; value += tickSize) {
+    const yy = y(value);
+    ctx.strokeStyle = '#171b25';
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(yy) + 0.5);
+    ctx.lineTo(chartW, Math.round(yy) + 0.5);
+    ctx.stroke();
+    ctx.fillStyle = '#788399';
+    ctx.fillText(String(value), W - 3, yy);
+  }
+}
+
+function drawCrosshair(ctx, p, chartW, H, chartH, lo, hi, y) {
+  const point = p.pointer;
+  if (!point || point.x < 0 || point.x > chartW || point.y < 8 || point.y > chartH + 8) return;
+  const price = hi - ((point.y - 8) / chartH) * (hi - lo);
+  const cy = Math.max(8, Math.min(H - 8, point.y));
+
+  ctx.save();
+  ctx.strokeStyle = 'rgba(190,200,220,0.55)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(0, Math.round(cy) + 0.5);
+  ctx.lineTo(chartW, Math.round(cy) + 0.5);
+  ctx.moveTo(Math.round(point.x) + 0.5, 8);
+  ctx.lineTo(Math.round(point.x) + 0.5, chartH + 8);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  const label = price.toFixed(p.decimals);
+  ctx.font = '10px ' + FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const boxW = PAD_R - 8;
+  const boxH = 17;
+  ctx.fillStyle = '#69758a';
+  ctx.fillRect(chartW + 4, cy - boxH / 2, boxW, boxH);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(label, chartW + 4 + boxW / 2, cy);
+  ctx.restore();
+}
+
+function drawZones(ctx, zones, isBsl, seqStart, seqEnd, liveH, liveL, x0, slot, chartW, H, y, pal) {
+  for (const z of zones) {
+    const breachedLive = !z.swept && (isBsl ? liveH > z.top : liveL < z.bottom);
+    const sweptView = z.swept || breachedLive;
+    const rSeq = z.swept ? z.right : seqEnd;
+    if (rSeq < seqStart) continue;
+
+    let x1 = x0 + (z.left - seqStart) * slot;
+    let x2 = x0 + (rSeq - seqStart + 1) * slot;
+    if (x2 <= 0 || x1 >= chartW) continue;
+    if (x1 < 0) x1 = 0;
+    if (x2 > chartW) x2 = chartW;
+
+    const yT = y(z.top), yB = y(z.bottom);
+    if (yB < 0 || yT > H) continue;
+
+    ctx.fillStyle = sweptView ? pal.fillSwept : pal.fill;
+    ctx.fillRect(x1, yT, x2 - x1, yB - yT);
+    ctx.strokeStyle = sweptView ? pal.borderSwept : pal.border;
+    ctx.setLineDash(sweptView ? [3, 3] : []);
+    ctx.strokeRect(x1 + 0.5, yT + 0.5, x2 - x1 - 1, yB - yT - 1);
+    ctx.setLineDash([]);
+
+    // 未扫荡区域显示 类型 + 剩余健康度（衰减）
+    if (!sweptView && yB - yT > 8) {
+      ctx.font = '10px ' + FONT;
+      ctx.fillStyle = pal.text;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(pal.label + ' ' + z.health + '%', x2 - 4, (yT + yB) / 2);
+    }
+  }
+}
+
+function drawMsbLines(ctx, p, seqStart, seqEnd, x0, slot, chartW, y) {
+  const msb = p.ob.msb;
+  if (!msb.length) return;
+  ctx.lineWidth = 1;
+  ctx.font = '9px ' + FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const m of msb) {
+    if (m.s1 < seqStart || m.s0 > seqEnd) continue;
+    const x1 = Math.max(0, x0 + (m.s0 - seqStart) * slot + slot / 2);
+    const x2 = Math.min(chartW, x0 + (m.s1 - seqStart) * slot + slot / 2);
+    if (x2 <= 0 || x1 >= chartW) continue;
+    const rgb = m.isBull ? '8,153,129' : '242,54,69';
+    const yy = Math.round(y(m.price)) + 0.5;
+    ctx.strokeStyle = `rgba(${rgb},0.75)`;
+    ctx.beginPath();
+    ctx.moveTo(x1, yy);
+    ctx.lineTo(x2, yy);
+    ctx.stroke();
+    ctx.fillStyle = `rgba(${rgb},0.9)`;
+    ctx.fillText('MSB', (x1 + x2) / 2, yy + (m.isBull ? 8 : -8));
+  }
+}
+
+function drawOrderBlocks(ctx, p, seqStart, seqEnd, x0, slot, chartW, H, y) {
+  for (const z of p.ob.obs) {
+    const rSeq = z.mitigated ? z.mitSeq : seqEnd + OB_EXTEND;
+    if (rSeq < seqStart) continue;
+
+    let x1 = x0 + (z.left - seqStart) * slot;
+    let x2 = x0 + (rSeq - seqStart + 1) * slot;
+    if (x2 <= 0 || x1 >= chartW) continue;
+    if (x1 < 0) x1 = 0;
+    if (x2 > chartW) x2 = chartW;
+
+    const yT = y(z.top), yB = y(z.bottom);
+    if (yB < 0 || yT > H) continue;
+
+    const rgb = z.mitigated ? '128,128,128' : z.isHPZ ? (z.isBull ? '29,233,182' : '255,82,82') : (z.isBull ? '8,153,129' : '242,54,69');
+    const fillA = z.mitigated ? 0.1 : z.isHPZ ? 0.2 : 0.15;
+    const borderA = z.mitigated ? 0.3 : z.isHPZ ? 0.6 : 0.4;
+
+    ctx.fillStyle = `rgba(${rgb},${fillA})`;
+    ctx.fillRect(x1, yT, x2 - x1, yB - yT);
+
+    // POC 中线
+    const yP = Math.round(y((z.top + z.bottom) / 2)) + 0.5;
+    ctx.strokeStyle = `rgba(${rgb},${z.mitigated ? 0.2 : z.isHPZ ? 0.6 : 0.3})`;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(x1, yP);
+    ctx.lineTo(x2, yP);
+    ctx.stroke();
+
+    // 外框
+    ctx.strokeStyle = `rgba(${rgb},${borderA})`;
+    ctx.strokeRect(x1 + 0.5, yT + 0.5, x2 - x1 - 1, yB - yT - 1);
+    ctx.setLineDash([]);
+
+    // 概率评分
+    if (yB - yT > 8) {
+      ctx.font = '10px ' + FONT;
+      ctx.fillStyle = `rgba(${rgb},${z.mitigated ? 0.5 : 0.95})`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(Math.round(z.score) + '%', x2 - 4, (yT + yB) / 2);
+    }
+  }
+}
+
+function drawGuppyLines(ctx, s, start, x0, slot, y) {
+  const end = s.n - 1;
+  const fastColor = '74,176,151';
+  const slowColor = '190,112,126';
+
+  // 淡色带只作趋势背景，不遮挡 K 线
+  for (const [first, last, color] of [
+    [0, GMMA_FAST_END - 1, fastColor],
+    [GMMA_FAST_END, GMMA_PERIODS.length - 1, slowColor],
+  ]) {
+    let begin = -1;
+    for (let k = start; k <= end + 1; k++) {
+      const valid = k <= end
+        && s.gmma[first][s.idx(k)] > 0
+        && s.gmma[last][s.idx(k)] > 0;
+      if (valid && begin < 0) begin = k;
+      if (!valid && begin >= 0) {
+        const finish = k - 1;
+        if (finish > begin) {
+          ctx.beginPath();
+          for (let n = begin; n <= finish; n++) {
+            const i = s.idx(n);
+            const x = x0 + (n - start) * slot + slot / 2;
+            ctx.lineTo(x, y(s.gmma[first][i]));
+          }
+          for (let n = finish; n >= begin; n--) {
+            const i = s.idx(n);
+            const x = x0 + (n - start) * slot + slot / 2;
+            ctx.lineTo(x, y(s.gmma[last][i]));
+          }
+          ctx.closePath();
+          ctx.fillStyle = `rgba(${color},0.045)`;
+          ctx.fill();
+        }
+        begin = -1;
+      }
+    }
+  }
+
+  // 六条短期线与六条长期线分别使用低透明度颜色
+  ctx.lineWidth = 0.8;
+  for (let periodIndex = 0; periodIndex < GMMA_PERIODS.length; periodIndex++) {
+    const color = periodIndex < GMMA_FAST_END ? fastColor : slowColor;
+    ctx.strokeStyle = `rgba(${color},0.28)`;
+    ctx.beginPath();
+    let pen = false;
+    for (let k = start; k <= end; k++) {
+      const i = s.idx(k);
+      const value = s.gmma[periodIndex][i];
+      if (value > 0) {
+        const x = x0 + (k - start) * slot + slot / 2;
+        if (pen) ctx.lineTo(x, y(value));
+        else { ctx.moveTo(x, y(value)); pen = true; }
+      } else {
+        pen = false;
+      }
+    }
+    ctx.stroke();
+  }
+  ctx.lineWidth = 1;
+}
+
+function drawIndicatorLines(ctx, s, start, x0, slot, y) {
+  // EMA200（黄色）
+  ctx.strokeStyle = EMA_COLOR;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  let pen = false;
+  for (let k = start; k < s.n; k++) {
+    const i = s.idx(k);
+    const v = s.ema[i];
+    if (v > 0) {
+      const x = x0 + (k - start) * slot + slot / 2;
+      const yy = y(v);
+      if (pen) ctx.lineTo(x, yy); else { ctx.moveTo(x, yy); pen = true; }
+    } else {
+      pen = false;
+    }
+  }
+  ctx.stroke();
+
+  // Supertrend：按方向分段着色（多头绿 / 空头红）
+  let px = 0, py = 0, hasPrev = false;
+  for (let k = start; k < s.n; k++) {
+    const i = s.idx(k);
+    const v = s.st[i];
+    if (!(v > 0)) { hasPrev = false; continue; }
+    const x = x0 + (k - start) * slot + slot / 2;
+    const yy = y(v);
+    if (hasPrev) {
+      ctx.strokeStyle = s.stUp[i] ? UP : DOWN;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(x, yy);
+      ctx.stroke();
+    }
+    px = x; py = yy; hasPrev = true;
+  }
+  ctx.lineWidth = 1;
+}
+
+function drawSignals(ctx, p, s, seqStart, seqEnd, x0, slot, chartW, H, y) {
+  const sigs = p.signals;
+  if (!sigs.length) return;
+  ctx.font = 'bold 9px ' + FONT;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const g of sigs) {
+    if (g.seq < seqStart || g.seq > seqEnd) continue;
+    const k = g.seq - s.base;
+    if (k < 0 || k >= s.n) continue;
+    const i = s.idx(k);
+    const cx = Math.min(chartW - 14, Math.max(14, x0 + (g.seq - seqStart) * slot + slot / 2));
+    let cy = g.isBsl ? y(s.high[i]) - 10 : y(s.low[i]) + 10;
+    cy = Math.max(8, Math.min(H - 8, cy));
+    const alpha = 1 - g.trans / 100;
+    ctx.fillStyle = g.isBsl ? `rgba(242,54,69,${alpha})` : `rgba(8,153,129,${alpha})`;
+    ctx.fillRect(Math.round(cx - 13), Math.round(cy - 6), 26, 12);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(g.type, cx, cy + 0.5);
+  }
+}
+
+function setPrice(p, price, flash = true) {
+  if (!(price > 0)) return;
+  const text = price.toFixed(p.decimals);
+  const direction = Number.isNaN(p.lastPrice) ? 0 : price > p.lastPrice ? 1 : price < p.lastPrice ? -1 : 0;
+  if (text !== p.lastText) {
+    p.lastText = text;
+    p.priceEl.textContent = text;
+  }
+  if (direction && flash) {
+    const now = performance.now();
+    const directionClass = direction > 0 ? 'up' : 'down';
+    const flashClass = direction > 0 ? 'flash-up' : 'flash-down';
+    p.priceEl.classList.remove('up', 'down');
+    p.priceEl.classList.add(directionClass);
+    if (direction !== p.lastDirection || now - p.lastFlashAt >= 550) {
+      p.priceEl.classList.remove('flash-up', 'flash-down');
+      void p.priceEl.offsetWidth;
+      p.priceEl.classList.add(flashClass);
+      p.lastFlashAt = now;
+      p.lastDirection = direction;
+    }
+  }
+  p.lastPrice = price;
+}
+
+// 拉取 2 页共 600 根历史 K 线（按时间倒序返回），保证 EMA200 覆盖整个可见区间
+async function fetchCandles(instId, barName) {
+  const rows = [];
+  let after = '';
+  for (let page = 0; page < 2; page++) {
+    const res = await fetch(`${REST}?instId=${instId}&bar=${barName}&limit=300${after ? '&after=' + after : ''}`);
+    const json = await res.json();
+    if (json.code !== '0' || !json.data || !json.data.length) break;
+    for (let i = 0; i < json.data.length; i++) rows.push(json.data[i]);
+    after = json.data[json.data.length - 1][0];
+    if (json.data.length < 300) break;
+  }
+  return rows;
+}
+
+async function loadCandles(p) {
+  const targetBar = bar;
+  try {
+    const rows = await fetchCandles(p.instId, targetBar);
+    if (targetBar !== bar || !rows.length) return;
+    const s = p.series;
+    s.reset();
+    // REST 返回按时间倒序，反转为正序写入环形缓冲
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i];
+      s.push(+r[0], +r[1], +r[2], +r[3], +r[4], +r[5]);
+    }
+    // 用历史已收盘 K 线重放指标、订单块、反转信号分析
+    resetPanelAnalysis(p);
+    for (let k = 0; k < s.n - 1; k++) {
+      const i = s.idx(k);
+      processClosedBar(p, s.open[i], s.high[i], s.low[i], s.close[i], s.vol[i], s.base + k);
+    }
+    previewIndicators(p);
+    setPrice(p, +rows[0][4], false);
+    dirty = true;
+    requestRender();
+  } catch {
+    // 拉取失败时忽略，WS 推送仍会更新当前 K 线
+  }
+}
+
+function candleArgs(barName) {
+  return [...panels.keys()].map(instId => ({ channel: 'candle' + barName, instId }));
+}
+
+function onMessage(ev) {
+  const raw = ev.data;
+  if (raw === 'pong') return;
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return; }
+  if (msg.event || !msg.arg || !msg.data) return;
+  const p = panels.get(msg.arg.instId);
+  if (!p) return;
+
+  if (msg.arg.channel === 'tickers') {
+    const t = msg.data[0];
+    if (t) {
+      setPrice(p, +t.last);
+    }
+    return;
+  }
+  if (msg.arg.channel === 'candle' + bar) {
+    if (document.hidden) return;   // 页面隐藏时不处理，恢复可见时由 REST 补齐
+    const d = msg.data;
+    const s = p.series;
+    for (let i = 0; i < d.length; i++) {
+      const r = d[i];
+      const ts = +r[0];
+      // 先记录当前最后一根：若追加了新 K 线，则旧的最后一根已收盘
+      const hasPrev = s.n > 0;
+      const pIdx = hasPrev ? s.idx(s.n - 1) : 0;
+      const pTs = hasPrev ? s.ts[pIdx] : 0;
+      const pO = s.open[pIdx], pH = s.high[pIdx], pL = s.low[pIdx], pC = s.close[pIdx], pV = s.vol[pIdx];
+      const pSeq = s.base + s.n - 1;
+      const seq = s.push(ts, +r[1], +r[2], +r[3], +r[4], +r[5]);
+      if (seq < 0) continue;
+      if (hasPrev && ts > pTs && seq > pSeq) {
+        processClosedBar(p, pO, pH, pL, pC, pV, pSeq);
+      }
+    }
+    previewIndicators(p);
+    const last = d[d.length - 1];
+    if (last) setPrice(p, +last[4]);
+    dirty = true;
+    requestRender();
+  }
+}
+
+function openSocket(url, onopen) {
+  const sock = { ws: null, ping: 0, retry: 0, delay: 1000 };
+
+  const schedule = () => {
+    clearTimeout(sock.retry);
+    sock.retry = setTimeout(connect, sock.delay);
+    sock.delay = Math.min(sock.delay * 2, 15000);
+  };
+
+  function connect() {
+    clearInterval(sock.ping);
+    clearTimeout(sock.retry);
+    const ws = new WebSocket(url);
+    sock.ws = ws;
+    ws.onopen = () => {
+      sock.delay = 1000;
+      sock.ping = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 20000);
+      onopen(ws);
+    };
+    ws.onmessage = onMessage;
+    ws.onclose = () => {
+      clearInterval(sock.ping);
+      schedule();
+    };
+    ws.onerror = () => { try { ws.close(); } catch {} };
+  }
+
+  connect();
+  return sock;
+}
+
+const instIds = [...panels.keys()];
+let bizSocket;
+
+openSocket(WS_PUBLIC, ws => {
+  ws.send(JSON.stringify({ op: 'subscribe', args: instIds.map(instId => ({ channel: 'tickers', instId })) }));
+});
+
+bizSocket = openSocket(WS_BUSINESS, ws => {
+  ws.send(JSON.stringify({ op: 'subscribe', args: candleArgs(bar) }));
+  for (const p of panels.values()) loadCandles(p);   // 首次连接与断线重连都补齐历史
+});
+
+const barsEl = document.getElementById('bars');
+barsEl.addEventListener('click', e => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  const next = btn.dataset.bar;
+  if (next === bar) return;
+  const old = bar;
+  bar = next;
+  updateCountdowns();
+  for (const b of barsEl.children) b.classList.toggle('on', b.dataset.bar === bar);
+  for (const p of panels.values()) {
+    p.series.reset();
+    resetPanelAnalysis(p);
+    dirty = true;
+  }
+  requestRender();
+  const ws = bizSocket.ws;
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify({ op: 'unsubscribe', args: candleArgs(old) }));
+    ws.send(JSON.stringify({ op: 'subscribe', args: candleArgs(bar) }));
+  }
+  for (const p of panels.values()) loadCandles(p);
+});
+
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hiddenAt = Date.now();
+    return;
+  }
+  // 隐藏期间跳过了 K 线推送，隐藏较久时用 REST 补齐历史缺口
+  if (hiddenAt && Date.now() - hiddenAt > 5000) {
+    for (const p of panels.values()) loadCandles(p);
+  }
+  requestRender();
+});
+
+requestRender();
+</script>
+</body>
+</html>
